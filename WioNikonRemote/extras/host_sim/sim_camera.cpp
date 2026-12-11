@@ -13,6 +13,7 @@
 #include <cmath>
 
 #include "../../ptp_codes.h"
+#include "../../usb_bulk.h"
 
 // ---------------------------------------------------------------------------
 // Virtual time / pins / serial
@@ -71,6 +72,11 @@ static uint32_t g_pendingSetTid = 0;
 static std::deque<std::pair<uint16_t, uint32_t>> g_events;
 static int g_busyPolls = 0;
 static bool g_vbus = false;
+// Current IN container being delivered packet by packet.
+static std::vector<uint8_t> g_cur;
+static size_t g_curOff = 0;
+static bool g_curActive = false;
+static bool g_midNakDone = false;
 static uint32_t g_objCounter = 0x1000;
 static int g_fileNo = 41;
 
@@ -150,6 +156,7 @@ void simResetCamera(const SimConfig &cfg) {
   g_state = SimState();
   g_state.cfg = cfg;
   g_inQ.clear();
+  g_curActive = false;
   g_out.clear();
   g_events.clear();
   g_sessionOpen = false;
@@ -460,6 +467,7 @@ void USBHost::Task() {
     g_enumerated = false;
     dev->Release();
     g_inQ.clear();
+    g_curActive = false;
     g_out.clear();
     g_sessionOpen = false;
   }
@@ -496,58 +504,99 @@ uint32_t USBHost::ctrlReq(uint32_t, uint32_t, uint8_t, uint8_t bRequest, uint8_t
   if (bRequest == PTP_REQ_DEVICE_RESET) {
     g_state.deviceResets++;
     g_inQ.clear();
+    g_curActive = false;
     g_out.clear();
     g_sessionOpen = false;
   }
   return 0;
 }
 
-uint32_t USBHost::outTransfer(uint32_t, uint32_t ep, uint32_t nbytes, uint8_t *data) {
-  if (!g_vbus) return USB_ERROR_TRANSFER_TIMEOUT;
-  if (ep != 2) g_state.protocolErrors++;
-  g_now += 1;
-  g_out.insert(g_out.end(), data, data + nbytes);
-  g_state.bytesOut += nbytes;
-  deviceConsume();
-  return 0;
+// ---------------------------------------------------------------------------
+// UsbBulk (usb_bulk.h) on top of the simulated camera. Same contract as the
+// SAMD51 register driver: one packet per hardware transfer, NAKs retried
+// until the deadline, IN ends on a short packet / ZLP or at `cap`.
+// ---------------------------------------------------------------------------
+struct SimPipe {
+  bool open = false, in = false;
+  uint8_t addr = 0, ep = 0;
+};
+static SimPipe g_pipes[8];
+
+const char *UsbBulk::name(UsbBulk::Result r) {
+  static const char *n[] = {"ok", "timeout", "stall", "bus error", "no device"};
+  return r <= UsbBulk::NO_DEVICE ? n[r] : "?";
+}
+uint32_t UsbBulk::takeErrorCount() { return 0; }
+
+void UsbBulk::open(uint8_t pipe, uint8_t devAddr, uint8_t epNum, bool in) {
+  if (pipe == 0 || pipe >= 8) g_state.protocolErrors++;
+  g_pipes[pipe] = SimPipe{true, in, devAddr, epNum};
+  g_state.pipeOpens++;
+}
+void UsbBulk::close(uint8_t pipe) { g_pipes[pipe].open = false; }
+void UsbBulk::resetToggle(uint8_t pipe) {
+  if (!g_pipes[pipe].open) g_state.protocolErrors++;
 }
 
-// Current IN transfer being delivered packet by packet.
-static std::vector<uint8_t> g_cur;
-static size_t g_curOff = 0;
-static bool g_curActive = false;
+static bool simDeadlineLeft(uint32_t deadline) { return (int32_t)(deadline - g_now) > 0; }
 
-uint32_t USBHost::inTransfer(uint32_t, uint32_t ep, uint16_t *nbytesptr, uint8_t *data, uint8_t) {
-  const uint16_t want = *nbytesptr;
-  *nbytesptr = 0;
-  if (!g_vbus) return USB_ERROR_TRANSFER_TIMEOUT;
-  if (ep != 1) g_state.protocolErrors++;
+UsbBulk::Result UsbBulk::out(uint8_t pipe, const uint8_t *buf, uint16_t len, uint32_t deadline) {
+  (void)deadline;
+  if (!g_vbus) return UsbBulk::NO_DEVICE;
+  const SimPipe &p = g_pipes[pipe];
+  if (!p.open || p.in || p.ep != 2) g_state.protocolErrors++;
+  g_now += 1;
+  g_out.insert(g_out.end(), buf, buf + len);
+  g_state.bytesOut += len;
+  deviceConsume();
+  return UsbBulk::OK;
+}
+
+
+UsbBulk::Result UsbBulk::in(uint8_t pipe, uint8_t *data, uint16_t cap, uint16_t *got,
+                            uint32_t deadline) {
+  *got = 0;
+  if (!g_vbus) return UsbBulk::NO_DEVICE;
+  const SimPipe &p = g_pipes[pipe];
+  if (!p.open || !p.in || p.ep != 1) g_state.protocolErrors++;
   // The SAMD DMA always writes whole packets: requested length must be a
   // multiple of 64 or the last packet could overrun the buffer.
-  if (want % 64) g_state.dmaOverrunRisk++;
-  uint16_t got = 0;
-  for (;;) {
-    if (!g_curActive) {
-      if (g_inQ.empty()) {
-        g_now += 1;  // NAK
-        if (got) return 0;
-        return USB_ERRORFLOW;
+  if (cap % 64 || cap == 0) g_state.dmaOverrunRisk++;
+  while (*got + 64 <= cap) {
+    // Wait (NAK) until the camera has something to send.
+    for (;;) {
+      if (!g_vbus) return UsbBulk::NO_DEVICE;
+      if (g_curActive && g_curOff > 0 && g_state.cfg.midNakMs > 0 && !g_midNakDone) {
+        // Camera pauses between packets of one container.
+        g_now += g_state.cfg.midNakMs;
+        g_midNakDone = true;
+        g_state.midNaks++;
+        if (!simDeadlineLeft(deadline)) return UsbBulk::TIMEOUT;
       }
+      if (g_curActive || !g_inQ.empty()) break;
+      g_now += 1;  // NAK, retried next frame
+      if (!simDeadlineLeft(deadline)) return UsbBulk::TIMEOUT;
+    }
+    if (!g_curActive) {
       g_cur = g_inQ.front();
       g_inQ.pop_front();
       g_curOff = 0;
       g_curActive = true;
     }
+    g_midNakDone = false;
     size_t left = g_cur.size() - g_curOff;
-    size_t pkt = left < 64 ? left : 64;  // 0 = zero-length packet
-    memcpy(data + got, g_cur.data() + g_curOff, pkt);
-    g_curOff += pkt;
-    got += pkt;
-    g_state.bytesIn += pkt;
-    if (pkt < 64) g_curActive = false;  // short packet / ZLP ends the transfer
-    if (pkt < 64 || got >= want) {
-      *nbytesptr = got;
-      return 0;
+    if (left == 0 && g_state.cfg.noZlp) {
+      // Device that sends no ZLP after an aligned container: next container.
+      g_curActive = false;
+      continue;
     }
+    size_t pkt = left < 64 ? left : 64;  // 0 = zero-length packet
+    memcpy(data + *got, g_cur.data() + g_curOff, pkt);
+    g_curOff += pkt;
+    *got += pkt;
+    g_state.bytesIn += pkt;
+    if (pkt < 64) g_curActive = false;  // short packet / ZLP ends the container
+    if (pkt < 64) break;                // ...and the USB transfer
   }
+  return UsbBulk::OK;
 }

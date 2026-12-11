@@ -15,7 +15,6 @@ static inline uint16_t get16(const uint8_t *p) { return p[0] | (p[1] << 8); }
 static inline uint32_t get32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
-static inline bool timeLeft(uint32_t deadline) { return (int32_t)(deadline - millis()) > 0; }
 static inline bool vbusUp() { return UHD_GetVBUSState() == UHD_STATE_CONNECTED; }
 
 PtpTransport::PtpTransport(USBHost *usb) : pUsb(usb) {
@@ -25,8 +24,8 @@ PtpTransport::PtpTransport(USBHost *usb) : pUsb(usb) {
     epInfo[i].bmAttribs = 0;
     epInfo[i].bmSndToggle = 0;
     epInfo[i].bmRcvToggle = 0;
-    // Bulk endpoints: count NAKs so an idle camera returns USB_ERRORFLOW
-    // quickly and the retry loop below (with its own deadline) takes over.
+    // Only the control endpoint goes through the library; bulk endpoints
+    // use our own pipes (usb_bulk.cpp).
     epInfo[i].bmNakPower = USB_NAK_MAX_POWER;
   }
   if (pUsb) pUsb->RegisterDeviceClass(this);
@@ -102,25 +101,30 @@ uint32_t PtpTransport::Init(uint32_t parent, uint32_t port, uint32_t lowspeed) {
     rcode = USB_DEV_CONFIG_ERROR_DEVICE_NOT_SUPPORTED;
     goto fail;
   }
-  if (epInfo[EP_IN].epAddr == epInfo[EP_OUT].epAddr) {
-    // The SAMD host maps pipe number == endpoint number; shared numbers
-    // would share one data-toggle record. Nikon cameras use distinct ones.
-    LOGF("usb: WARNING bulk IN/OUT share endpoint number %lu", epInfo[EP_IN].epAddr);
+  if (epInfo[EP_IN].maxPktSize != 64 || epInfo[EP_OUT].maxPktSize != 64) {
+    // Full-speed bulk is always 64; anything else is a descriptor oddity.
+    LOGF("usb: note: bulk wMaxPacketSize in %lu / out %lu, using 64", epInfo[EP_IN].maxPktSize,
+         epInfo[EP_OUT].maxPktSize);
   }
 
-  // Control + bulk IN + bulk OUT (+ interrupt IN when present).
-  bNumEP = epInfo[EP_INT].epAddr ? 4 : 3;
+  // The library only ever sees the control endpoint, so it never touches
+  // the bulk pipes (its own bulk path loses packets, see usb_bulk.h).
+  bNumEP = 1;
   rcode = pUsb->setEpInfoEntry(bAddress, bNumEP, epInfo);
   if (rcode) goto fail;
 
   rcode = pUsb->setConf(bAddress, 0, bConfNum);
   if (rcode) goto fail;
 
+  UsbBulk::open(kPipeIn, bAddress, epInAddr & 0x0F, true);
+  UsbBulk::open(kPipeOut, bAddress, epOutAddr & 0x0F, false);
+  pipesOpen = true;
+
   configured = true;
   transactionId = 0;
   gen++;
-  LOGF("usb: PTP interface %u ready (conf %u, in 0x%02x, out 0x%02x)", bIface, bConfNum,
-       epInAddr, epOutAddr);
+  LOGF("usb: PTP interface %u ready (conf %u, in 0x%02x, out 0x%02x%s)", bIface, bConfNum,
+       epInAddr, epOutAddr, epInfo[EP_INT].epAddr ? ", event ep" : "");
   return 0;
 
 fail:
@@ -161,6 +165,11 @@ void PtpTransport::EndpointXtract(uint32_t conf, uint32_t iface, uint32_t alt, u
 }
 
 uint32_t PtpTransport::Release() {
+  if (pipesOpen) {
+    UsbBulk::close(kPipeIn);
+    UsbBulk::close(kPipeOut);
+    pipesOpen = false;
+  }
   if (bAddress) {
     LOGF("usb: release device at %u", bAddress);
     pUsb->GetAddressPool().FreeAddress(bAddress);
@@ -185,44 +194,32 @@ uint32_t PtpTransport::Release() {
 // ---------------------------------------------------------------------------
 // Bulk helpers
 // ---------------------------------------------------------------------------
-uint32_t PtpTransport::bulkOut(const uint8_t *data, uint32_t len) {
-  return pUsb->outTransfer(bAddress, epInfo[EP_OUT].epAddr, len, (uint8_t *)data);
+UsbBulk::Result PtpTransport::bulkOut(const uint8_t *data, uint32_t len, uint32_t deadline) {
+  return UsbBulk::out(kPipeOut, data, (uint16_t)len, deadline);
 }
 
-// One USB IN transfer (ends on short packet or when `cap` bytes arrived).
-// NAKs (camera has nothing to say yet) are retried until `deadline`.
-uint32_t PtpTransport::bulkIn(uint8_t *buf, uint16_t cap, uint16_t *got, uint32_t deadline) {
-  for (;;) {
-    uint16_t n = cap;
-    uint32_t rc = pUsb->inTransfer(bAddress, epInfo[EP_IN].epAddr, &n, buf);
-    if (rc == 0) {
-      *got = n;
-      return 0;
-    }
-    if (n > 0) {
-      // Some packets arrived before the error: keep them and resync toggle.
-      epInfo[EP_IN].bmRcvToggle = USB_HOST_DTGL(epInfo[EP_IN].epAddr);
-      *got = n;
-      return 0;
-    }
-    if (!vbusUp()) return rc;
-    if ((rc == USB_ERRORFLOW || rc == USB_ERROR_TRANSFER_TIMEOUT) && timeLeft(deadline)) continue;
-    return rc;
-  }
+// One USB IN transfer (ends on a short packet or when `cap` bytes arrived).
+// The controller retries NAKs by itself until `deadline`. Bytes that did
+// arrive before a timeout are valid and in order, so they are returned.
+UsbBulk::Result PtpTransport::bulkIn(uint8_t *buf, uint16_t cap, uint16_t *got, uint32_t deadline) {
+  UsbBulk::Result r = UsbBulk::in(kPipeIn, buf, cap, got, deadline);
+  if (r == UsbBulk::TIMEOUT && *got > 0) return UsbBulk::OK;
+  return r;
 }
 
-uint16_t PtpTransport::fail(uint32_t usbErr) {
-  lastUsbErr = usbErr;
-  LOGF("ptp: usb error 0x%02lx", usbErr);
-  if (usbErr == USB_ERRORFLOW || usbErr == USB_ERROR_TRANSFER_TIMEOUT) return PTP_RC_X_TIMEOUT;
+uint16_t PtpTransport::fail(UsbBulk::Result r, const char *phase) {
+  lastUsbErr = r;
+  uint32_t errs = UsbBulk::takeErrorCount();
+  LOGF("ptp: %s failed: %s%s", phase, UsbBulk::name(r), errs ? " (bus errors)" : "");
+  if (r == UsbBulk::TIMEOUT) return PTP_RC_X_TIMEOUT;
   return PTP_RC_X_USB_ERROR;
 }
 
 uint16_t PtpTransport::readResponse(uint32_t deadline, PtpResponse *resp) {
   uint16_t got = 0;
   do {  // skip zero-length packets that terminate an aligned data phase
-    uint32_t rc = bulkIn(chunk, kChunk, &got, deadline);
-    if (rc) return fail(rc);
+    UsbBulk::Result rc = bulkIn(chunk, kChunk, &got, deadline);
+    if (rc) return fail(rc, "response");
   } while (got == 0);
 
   if (got < PTP_HDR_LEN || get16(chunk + 4) != PTP_CT_RESPONSE) {
@@ -262,8 +259,8 @@ uint16_t PtpTransport::transaction(uint16_t op, const uint32_t *p, uint8_t np, b
   put16(txbuf + 6, op);
   put32(txbuf + 8, tid);
   for (uint8_t i = 0; i < np; i++) put32(txbuf + PTP_HDR_LEN + 4 * i, p[i]);
-  uint32_t rc = bulkOut(txbuf, clen);
-  if (rc) return fail(rc);
+  UsbBulk::Result rc = bulkOut(txbuf, clen, deadline);
+  if (rc) return fail(rc, "command");
 
   // ---- Data phase: host -> device ----
   if (dataOut) {
@@ -276,8 +273,8 @@ uint16_t PtpTransport::transaction(uint16_t op, const uint32_t *p, uint8_t np, b
     put16(txbuf + 6, op);
     put32(txbuf + 8, tid);
     memcpy(txbuf + PTP_HDR_LEN, outData, outLen);
-    rc = bulkOut(txbuf, dlen);
-    if (rc) return fail(rc);
+    rc = bulkOut(txbuf, dlen, deadline);
+    if (rc) return fail(rc, "data out");
   }
 
   // ---- Data phase: device -> host ----
@@ -285,7 +282,7 @@ uint16_t PtpTransport::transaction(uint16_t op, const uint32_t *p, uint8_t np, b
     uint16_t got = 0;
     do {
       rc = bulkIn(chunk, kChunk, &got, deadline);
-      if (rc) return fail(rc);
+      if (rc) return fail(rc, "data in");
     } while (got == 0);
     if (got < PTP_HDR_LEN) return PTP_RC_X_PROTOCOL;
 
@@ -314,8 +311,16 @@ uint16_t PtpTransport::transaction(uint16_t op, const uint32_t *p, uint8_t np, b
     };
     store(chunk + PTP_HDR_LEN, got - PTP_HDR_LEN);
     while (received < total) {
-      rc = bulkIn(chunk, kChunk, &got, deadline);
-      if (rc) return fail(rc);
+      // Ask for no more than what is left (rounded up to whole packets), so
+      // a device that sends no ZLP after an aligned data phase cannot have
+      // its response container swallowed into this transfer.
+      uint32_t left = total - received;
+      uint16_t want = left >= kChunk ? kChunk : (uint16_t)((left + 63) & ~63u);
+      rc = bulkIn(chunk, want, &got, deadline);
+      if (rc) {
+        LOGF("ptp: data in stopped at %lu/%lu bytes", received, total);
+        return fail(rc, "data in");
+      }
       if (got == 0) {
         LOGF("ptp: data phase ended early (%lu/%lu)", received, total);
         return PTP_RC_X_PROTOCOL;
@@ -362,8 +367,9 @@ void PtpTransport::recover() {
   LOGF("ptp: device reset -> 0x%02lx", rc);
   pUsb->ctrlReq(bAddress, 0, epOut, USB_REQUEST_CLEAR_FEATURE, USB_FEATURE_ENDPOINT_HALT, 0, epInAddr, 0, 0, nullptr, nullptr);
   pUsb->ctrlReq(bAddress, 0, epOut, USB_REQUEST_CLEAR_FEATURE, USB_FEATURE_ENDPOINT_HALT, 0, epOutAddr, 0, 0, nullptr, nullptr);
-  epInfo[EP_IN].bmRcvToggle = 0;
-  epInfo[EP_OUT].bmSndToggle = 0;
+  // CLEAR_FEATURE(ENDPOINT_HALT) puts the device side back to DATA0.
+  UsbBulk::resetToggle(kPipeIn);
+  UsbBulk::resetToggle(kPipeOut);
   // No drain read here: on an idle pipe an IN transfer can block for the
   // library's full transfer timeout. Device Reset already flushed the camera.
   delay(50);

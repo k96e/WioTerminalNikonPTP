@@ -234,6 +234,49 @@ int main(int argc, char **argv) {
   }
   CHECK(okN == n, "%d/%d thumbnail sizes OK (%d multiples of 64, %d of 512)", okN, n, hit64, hit512);
 
+  printf("== camera variants: pauses between packets, no ZLP after aligned data\n");
+  struct Variant {
+    const char *name;
+    bool noZlp;
+    int midNakMs;
+  } variants[] = {{"pause 30 ms between packets", false, 30},
+                  {"no ZLP after aligned data", true, 0},
+                  {"both", true, 30}};
+  for (const Variant &v : variants) {
+    int vOk = 0, vN = 0;
+    for (int pad = 0; pad <= 120; pad += 7) {  // DeviceInfo sizes across packet boundaries
+      SimConfig c4 = cfg;
+      c4.busyOnFirstSet = false;
+      c4.noZlp = v.noZlp;
+      c4.midNakMs = v.midNakMs;
+      c4.padOps = pad;
+      // thumbnail container on a 512-byte boundary, or on a 64-byte one
+      // that is not a multiple of 512 (the data phase then ends mid-read)
+      long al = (pad / 21) % 2 ? 512 : 64;
+      long tl = ((base + al - 1) / al) * al;
+      if (al == 64 && tl % 512 == 0) tl += 64;
+      c4.thumbPad = (int)(tl - base);
+      simResetCamera(c4);
+      simPlug(true);
+      bool ok = runUntil([] { return screen == Screen::Home && cam.state() == CamState::Ready; }, 20000);
+      ok = ok && cam.opCount() == (uint16_t)std::min(16 + pad, 256);
+      if (pad % 21 == 0) {  // capture on some of them (slow with pauses)
+        press(WIO_KEY_A);
+        ok = ok && screen == Screen::Preview && simState().thumbContainerLen == (uint32_t)tl;
+        runFor(1500);
+      }
+      ok = ok && cam.state() == CamState::Ready && simState().protocolErrors == 0 &&
+           simState().dmaOverrunRisk == 0 && (v.midNakMs == 0 || simState().midNaks > 0);
+      vOk += ok;
+      vN++;
+      if (!ok) printf("  %s pad=%d failed (state %d)\n", v.name, pad, (int)cam.state());
+      simPlug(false);
+      runFor(50);
+      sel = P_SHUTTER;
+    }
+    CHECK(vOk == vN, "%s: %d/%d", v.name, vOk, vN);
+  }
+
   printf("\n%s (%d failure%s)\n", g_fail ? "FAILED" : "ALL PASSED", g_fail, g_fail == 1 ? "" : "s");
   return g_fail ? 1 : 0;
 }

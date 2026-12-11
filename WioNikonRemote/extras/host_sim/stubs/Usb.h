@@ -31,7 +31,6 @@
 
 enum uhd_vbus_state_t { UHD_STATE_NO_VBUS = 0, UHD_STATE_DISCONNECTED = 1, UHD_STATE_CONNECTED = 2 };
 uhd_vbus_state_t UHD_GetVBUSState();
-#define USB_HOST_DTGL(p) 0
 
 struct EpInfo {
   uint32_t epAddr;
@@ -134,8 +133,7 @@ class USBHost {
   uint32_t ctrlReq(uint32_t addr, uint32_t ep, uint8_t bmReqType, uint8_t bRequest, uint8_t wValLo,
                    uint8_t wValHi, uint16_t wInd, uint16_t total, uint32_t nbytes, uint8_t *data,
                    USBReadParser *p);
-  uint32_t inTransfer(uint32_t addr, uint32_t ep, uint16_t *nbytesptr, uint8_t *data, uint8_t bInterval = 0);
-  uint32_t outTransfer(uint32_t addr, uint32_t ep, uint32_t nbytes, uint8_t *data);
+  // No inTransfer/outTransfer: the firmware must not use the library bulk path.
 
   USBDeviceConfig *dev = nullptr;
 

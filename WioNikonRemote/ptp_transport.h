@@ -9,6 +9,7 @@
 #include <Arduino.h>
 #include <Usb.h>
 #include "ptp_codes.h"
+#include "usb_bulk.h"
 
 struct PtpResponse {
   uint16_t code = PTP_RC_Undefined;
@@ -63,10 +64,14 @@ class PtpTransport : public USBDeviceConfig, public UsbConfigXtracter {
   uint16_t transaction(uint16_t op, const uint32_t *p, uint8_t np, bool dataOut,
                        const uint8_t *outData, uint32_t outLen, uint8_t *inBuf, uint32_t inCap,
                        uint32_t *inLen, uint32_t *inTotal, PtpResponse *resp, uint32_t timeoutMs);
-  uint32_t bulkOut(const uint8_t *data, uint32_t len);
-  uint32_t bulkIn(uint8_t *buf, uint16_t cap, uint16_t *got, uint32_t deadline);
+  UsbBulk::Result bulkOut(const uint8_t *data, uint32_t len, uint32_t deadline);
+  UsbBulk::Result bulkIn(uint8_t *buf, uint16_t cap, uint16_t *got, uint32_t deadline);
   uint16_t readResponse(uint32_t deadline, PtpResponse *resp);
-  uint16_t fail(uint32_t usbErr);
+  uint16_t fail(UsbBulk::Result r, const char *phase);
+
+  // Host pipes for the bulk endpoints (pipe 0 is the library's control pipe).
+  static const uint8_t kPipeIn = 1, kPipeOut = 2;
+  bool pipesOpen = false;
 
   USBHost *pUsb;
   EpInfo epInfo[EP_COUNT];
