@@ -1,0 +1,6 @@
+WioNikonRemote/extras/host_sim/build/
+WioNikonRemote/extras/host_sim/shots/
+build/
+*.elf
+*.map
+.DS_Store
