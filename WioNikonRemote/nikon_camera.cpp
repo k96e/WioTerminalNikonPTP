@@ -282,6 +282,8 @@ const char *NikonCamera::rcText(uint16_t rc) {
     case PTP_RC_X_TIMEOUT: return "Timeout";
     case PTP_RC_X_PROTOCOL: return "Protocol error";
     case PTP_RC_X_NOT_READY: return "Not connected";
+    case PTP_RC_X_NO_IMAGE: return "No new image";
+    case PTP_RC_NIKON_ChangeCameraModeFailed: return "Mode change failed";
   }
   static char buf[16];
   snprintf(buf, sizeof buf, "Error 0x%04X", rc);
@@ -369,7 +371,9 @@ bool NikonCamera::connect() {
     }
   }
 
-  controlMode = false;
+  controlMode = false;  // a new session starts in normal mode
+  needsPcMode = false;
+  release1Arg = false;
   resolveCodes();
   refreshAll();
   refreshStatus();
@@ -685,34 +689,28 @@ uint16_t NikonCamera::waitReady(uint32_t timeoutMs) {
   return rc;
 }
 
-uint16_t NikonCamera::capture(bool autofocus, CaptureResult *res, uint8_t *thumbBuf,
-                              uint32_t thumbCap, PhaseCb cb) {
-  *res = CaptureResult();
-  if (st != CamState::Ready) return res->code = PTP_RC_X_NOT_READY;
+bool NikonCamera::setPcMode(bool on) {
+  if (!supportsOp(PTP_OC_NIKON_ChangeCameraMode)) return false;
+  uint32_t mode = on ? 1 : 0;
+  uint16_t m = tr.command(PTP_OC_NIKON_ChangeCameraMode, &mode, 1);
+  LOGF("cam: ChangeCameraMode(%lu) -> %s", mode, rcText(m));
+  // libgphoto2: "ChangeCameraModeFailed does not seem to be problematic".
+  if (m != PTP_RC_OK && m != PTP_RC_NIKON_ChangeCameraModeFailed) return false;
+  controlMode = on;
+  return true;
+}
 
-  // Some Nikons want "PC camera mode" before remote release (as libgphoto2 does).
-  if (!controlMode && supportsOp(PTP_OC_NIKON_ChangeCameraMode)) {
-    uint32_t one = 1;
-    uint16_t m = tr.command(PTP_OC_NIKON_ChangeCameraMode, &one, 1);
-    LOGF("cam: ChangeCameraMode(1) -> %s", rcText(m));
-    controlMode = true;
-  }
-
-  // Drain queued events so we only see this shot's ObjectAdded.
-  pollEvents();
-
-  if (cb) cb(autofocus ? "Focusing" : "Releasing");
+uint16_t NikonCamera::release(bool autofocus) {
   uint16_t rc;
   uint32_t until = millis() + 3000;
   if (supportsOp(PTP_OC_NIKON_InitiateCaptureRecInMedia)) {
     // 0x9207(af, target): af 0xFFFFFFFE = AF then release, 0xFFFFFFFF = no AF;
     // target 0 = memory card.
-    bool oneArg = false;
     do {
       uint32_t p[2] = {autofocus ? 0xFFFFFFFEu : 0xFFFFFFFFu, 0};
-      rc = tr.command(PTP_OC_NIKON_InitiateCaptureRecInMedia, p, oneArg ? 1 : 2, nullptr, 20000);
-      if (rc == PTP_RC_ParameterNotSupported && !oneArg) {
-        oneArg = true;  // older bodies take a single argument
+      rc = tr.command(PTP_OC_NIKON_InitiateCaptureRecInMedia, p, release1Arg ? 1 : 2, nullptr, 20000);
+      if (rc == PTP_RC_ParameterNotSupported && !release1Arg) {
+        release1Arg = true;  // older bodies take a single argument
         continue;
       }
       if (!isBusy(rc) && rc != PTP_RC_NIKON_InvalidStatus) break;
@@ -726,8 +724,47 @@ uint16_t NikonCamera::capture(bool autofocus, CaptureResult *res, uint8_t *thumb
       delay(50);
     } while ((int32_t)(until - millis()) > 0);
   }
-  res->code = rc;
-  LOGF("cam: release -> %s", rcText(rc));
+  return rc;
+}
+
+uint16_t NikonCamera::capture(bool autofocus, CaptureResult *res, uint8_t *thumbBuf,
+                              uint32_t thumbCap, PhaseCb cb) {
+  *res = CaptureResult();
+  if (st != CamState::Ready) return res->code = PTP_RC_X_NOT_READY;
+  uint16_t rc = captureShot(autofocus, res, thumbBuf, thumbCap, cb);
+#if APP_PC_CONTROL_MODE == 0
+  // Hand the body back: leaves the "connected to computer" screen and
+  // unlocks the camera's own controls and monitor.
+  if (controlMode && st == CamState::Ready && tr.attached()) setPcMode(false);
+#endif
+  return res->code = rc;
+}
+
+uint16_t NikonCamera::captureShot(bool autofocus, CaptureResult *res, uint8_t *thumbBuf,
+                                  uint32_t thumbCap, PhaseCb cb) {
+#if APP_PC_CONTROL_MODE == 1
+  if (!controlMode) setPcMode(true);
+#else
+  // Only bodies that refused a release without it go into PC control mode.
+  if (needsPcMode && !controlMode) setPcMode(true);
+#endif
+
+  // Drain queued events so we only see this shot's ObjectAdded.
+  pollEvents();
+
+  if (cb) cb(autofocus ? "Focusing" : "Releasing");
+  uint16_t rc = release(autofocus);
+  LOGF("cam: release -> %s%s", rcText(rc), controlMode ? " (PC control mode)" : "");
+  if (rc != PTP_RC_OK && !controlMode && !isTransportError(rc) && rc != PTP_RC_NIKON_OutOfFocus &&
+      rc != PTP_RC_StoreFull && rc != PTP_RC_StoreNotAvailable && rc != PTP_RC_NIKON_StoreError &&
+      supportsOp(PTP_OC_NIKON_ChangeCameraMode)) {
+    LOGF("cam: release refused, retrying in PC control mode");
+    if (setPcMode(true)) {
+      needsPcMode = true;
+      rc = release(autofocus);
+      LOGF("cam: release -> %s (PC control mode)", rcText(rc));
+    }
+  }
   if (rc != PTP_RC_OK) {
     handleTransportError(rc);
     return rc;
@@ -736,13 +773,21 @@ uint16_t NikonCamera::capture(bool autofocus, CaptureResult *res, uint8_t *thumb
   if (cb) cb("Exposing");
   // Long exposures: wait up to 15 min for the camera to become ready again.
   rc = waitReady(15UL * 60UL * 1000UL);
-  if (rc != PTP_RC_OK) LOGF("cam: DeviceReady -> %s", rcText(rc));
+  if (rc != PTP_RC_OK) {
+    // e.g. 0xA002 "out of focus": the shutter never fired.
+    LOGF("cam: DeviceReady -> %s", rcText(rc));
+    if (rc == PTP_RC_NIKON_OutOfFocus || rc == PTP_RC_NIKON_HardwareError ||
+        rc == PTP_RC_NIKON_StoreError || rc == PTP_RC_StoreFull) {
+      refreshStatus();
+      return rc;
+    }
+  }
 
   if (cb) cb("Saving");
   // Wait for ObjectAdded of an image (not a newly created folder).
   uint32_t handle = 0;
   bool done = false;
-  uint32_t evUntil = millis() + 8000;
+  uint32_t evUntil = millis() + APP_IMAGE_EVENT_MS;
   while (!handle && (int32_t)(evUntil - millis()) > 0 && tr.attached()) {
     uint32_t hs[4];
     uint8_t nh = 0;
@@ -773,6 +818,10 @@ uint16_t NikonCamera::capture(bool autofocus, CaptureResult *res, uint8_t *thumb
   }
   res->handle = handle;
   refreshStatus();
+  if (!handle) {
+    LOGF("cam: no ObjectAdded for an image within %u ms", (unsigned)APP_IMAGE_EVENT_MS);
+    return tr.attached() ? PTP_RC_X_NO_IMAGE : PTP_RC_X_NOT_READY;
+  }
 
 #if APP_SHOW_PREVIEW
   if (handle && thumbBuf && thumbCap && supportsOp(PTP_OC_GetThumb)) {

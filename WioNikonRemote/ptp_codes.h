@@ -70,6 +70,7 @@
 #define PTP_RC_X_TIMEOUT        0xF002
 #define PTP_RC_X_PROTOCOL       0xF003
 #define PTP_RC_X_NOT_READY      0xF004
+#define PTP_RC_X_NO_IMAGE       0xF005  // released, but no new image was reported
 
 // ---- Event codes ----
 #define PTP_EC_ObjectAdded          0x4002

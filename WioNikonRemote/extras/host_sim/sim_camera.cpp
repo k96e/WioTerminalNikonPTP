@@ -72,6 +72,7 @@ static uint32_t g_pendingSetTid = 0;
 static std::deque<std::pair<uint16_t, uint32_t>> g_events;
 static int g_busyPolls = 0;
 static bool g_vbus = false;
+static bool g_afFailPending = false;
 // Current IN container being delivered packet by packet.
 static std::vector<uint8_t> g_cur;
 static size_t g_curOff = 0;
@@ -157,6 +158,7 @@ void simResetCamera(const SimConfig &cfg) {
   g_state.cfg = cfg;
   g_inQ.clear();
   g_curActive = false;
+  g_afFailPending = false;
   g_out.clear();
   g_events.clear();
   g_sessionOpen = false;
@@ -308,12 +310,27 @@ static void handleCommand(uint16_t op, uint32_t tid, const std::vector<uint32_t>
       respond(PTP_RC_OK, tid);
       break;
     }
-    case PTP_OC_NIKON_ChangeCameraMode: respond(PTP_RC_OK, tid); break;
+    case PTP_OC_NIKON_ChangeCameraMode:
+      if (p.size() != 1 || p[0] > 1) g_state.protocolErrors++;
+      g_state.pcMode = p.empty() ? 0 : (int)p[0];
+      g_state.modeChanges++;
+      respond(PTP_RC_OK, tid);
+      break;
     case PTP_OC_NIKON_InitiateCaptureRecInMedia: {
+      if (g_state.cfg.requirePcMode && !g_state.pcMode) {
+        g_state.refusedReleases++;
+        respond(PTP_RC_NIKON_InvalidStatus, tid);
+        break;
+      }
       g_state.captures++;
       if (p.size() != 2 || p[1] != 0) g_state.protocolErrors++;
       g_state.lastAf = p[0] == 0xFFFFFFFE;
       g_busyPolls = 3;
+      if ((g_state.cfg.afFails && g_state.lastAf) || g_state.cfg.noImageEvent) {
+        g_afFailPending = g_state.cfg.afFails && g_state.lastAf;
+        respond(PTP_RC_OK, tid);
+        break;
+      }
       // New folder first (association), then the image itself.
       uint32_t folder = g_objCounter++, img = g_objCounter++;
       g_state.lastFolder = folder;
@@ -330,6 +347,9 @@ static void handleCommand(uint16_t op, uint32_t tid, const std::vector<uint32_t>
       if (g_busyPolls > 0) {
         g_busyPolls--;
         respond(PTP_RC_DeviceBusy, tid);
+      } else if (g_afFailPending) {
+        g_afFailPending = false;
+        respond(PTP_RC_NIKON_OutOfFocus, tid);
       } else {
         respond(PTP_RC_OK, tid);
       }

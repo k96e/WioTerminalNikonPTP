@@ -15,6 +15,17 @@
 // How long the preview stays on screen (any key dismisses it earlier).
 #define APP_PREVIEW_MS 4000
 
+// Nikon "PC control mode" (ChangeCameraMode 1). In this mode the body
+// shows a full-screen "connected to computer" message, its controls and
+// monitor are locked, and only the host can operate it.
+//   0 = enter it only if a release is refused without it, and leave it
+//       again (ChangeCameraMode 0) right after the shot.  [default]
+//   1 = enter it before the first release and stay in it (libgphoto2 style).
+#define APP_PC_CONTROL_MODE 0
+
+// How long to wait for the camera to report the new image after a release.
+#define APP_IMAGE_EVENT_MS 15000
+
 // Poll interval of Nikon GetEvent (0x90C7) while idle.
 #define APP_EVENT_POLL_MS 400
 // Full refresh of all parameters (fallback if events are missed).

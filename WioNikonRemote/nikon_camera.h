@@ -102,6 +102,10 @@ class NikonCamera {
   uint16_t getPropDesc(uint16_t code, PropState *ps);
   bool readPropU32(uint16_t code, uint32_t *v);
   uint16_t waitReady(uint32_t timeoutMs);
+  bool setPcMode(bool on);
+  uint16_t release(bool autofocus);
+  uint16_t captureShot(bool autofocus, CaptureResult *res, uint8_t *thumbBuf, uint32_t thumbCap,
+                       PhaseCb cb);
   void handleTransportError(uint16_t rc);
   void setStatus(const char *s);
 
@@ -122,7 +126,9 @@ class NikonCamera {
   int batteryPct = -1;
   int32_t remaining = -1;
   bool isoAutoOn = false;
-  bool controlMode = false;
+  bool controlMode = false;   // camera currently in PC control mode
+  bool needsPcMode = false;   // this body refused a release outside it
+  bool release1Arg = false;   // body takes 0x9207 with one parameter
   uint16_t dirty = 0;
 
   uint32_t nextEventPoll = 0;

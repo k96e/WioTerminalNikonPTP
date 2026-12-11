@@ -91,7 +91,7 @@ arduino-cli compile --fqbn Seeeduino:samd:seeed_wio_terminal WioNikonRemote
 | 0x1014 | GetDevicePropDesc | 读取当前值、可写标志、可选值（枚举/范围） |
 | 0x1016 | SetDevicePropValue | 设置参数（相机回 Busy 时自动重试） |
 | 0x90C7 | Nikon GetEvent | 属性变化、新文件、拍摄完成等事件 |
-| 0x90C2 | Nikon ChangeCameraMode(1) | 首次拍摄前进入 PC 控制模式（与 libgphoto2 一致） |
+| 0x90C2 | Nikon ChangeCameraMode(1/0) | 进入 / 退出 PC 控制模式。默认只在机身不进入该模式就拒绝拍摄时才使用，拍完立即退出（见 `config.h` 的 `APP_PC_CONTROL_MODE`） |
 | 0x9207 | Nikon InitiateCaptureRecInMedia | 拍照并存卡；参数 0xFFFFFFFE 表示先 AF，0xFFFFFFFF 表示不 AF |
 | 0x100E | InitiateCapture | 不支持 0x9207 的机型用它兜底 |
 | 0x90C8 | Nikon DeviceReady | 等待曝光、写卡完成 |
@@ -134,7 +134,7 @@ WioNikonRemote/      Arduino 工程目录（文件夹名必须与 .ino 同名）
 WioNikonRemote/extras/host_sim/build.sh
 ```
 
-覆盖的场景包括：未连接 / 连接 / 断开；全部参数的解析与格式化；用选择器设置 ISO（含相机回 Busy 后重试）；长按连发；机身拨盘改值后事件刷新；只读参数；信息页；AF 与非 AF 拍摄、跳过新建文件夹取缩略图、剩余张数刷新；101 种 DeviceInfo 长度；18 种缩略图长度（正好落在 64/512 字节边界及其 ±1）；相机在数据包之间停顿 30 ms、对齐时不发零长度包，以及两者同时出现的情况。当前结果为 **ALL PASSED**。测试还会确认固件没有写 `PIN_USB_HOST_ENABLE` 和 `OUTPUT_CTR_5V`。
+覆盖的场景包括：未连接 / 连接 / 断开；全部参数的解析与格式化；用选择器设置 ISO（含相机回 Busy 后重试）；长按连发；机身拨盘改值后事件刷新；只读参数；信息页；AF 与非 AF 拍摄、跳过新建文件夹取缩略图、剩余张数刷新；101 种 DeviceInfo 长度；18 种缩略图长度（正好落在 64/512 字节边界及其 ±1）；相机在数据包之间停顿 30 ms、对齐时不发零长度包，以及两者同时出现的情况；只有在 PC 控制模式下才能拍摄的机身（进入后拍完会退出）、对焦失败、拍摄后没有新图像事件。当前结果为 **ALL PASSED**。测试还会确认固件没有写 `PIN_USB_HOST_ENABLE` 和 `OUTPUT_CTR_5V`。
 
 > 仿真只能证明协议逻辑和界面正确，不能替代真机。SAMD51 USB 硬件的时序、具体机型的固件行为，仍需在实物上验证，可以对照 Serial1 日志排查。
 
@@ -143,6 +143,8 @@ WioNikonRemote/extras/host_sim/build.sh
 - Wio Terminal 是 USB **全速**（12 Mbit/s）Host，所以只拉取缩略图，不下载原图，也不做实时取景。
 - 设备上的界面文字为英文：TFT_eSPI 自带的 GFX 字体只含 ASCII。如需中文，要另外生成点阵字库。
 - 曝光模式一般由机身拨盘决定，所以以徽标显示。相机若报告它可写，`setParam(P_MODE, …)` 接口已经支持。
+- **PC 控制模式**：尼康机身进入这个模式后，会全屏显示“已连接到计算机”，机身按键和屏幕都被锁定，只能由主机控制。默认固件先不进入这个模式直接拍；只有机身拒绝拍摄时才进入，拍完马上切回普通模式。如果要像 libgphoto2 那样一直保持在 PC 模式，把 `APP_PC_CONTROL_MODE` 设为 1。
+- 拍摄后如果相机报告对焦失败，界面显示 “Focus failed”；如果 15 秒内（`APP_IMAGE_EVENT_MS`）没有收到新图像事件，显示 “No new image”，不会再误报 “Saved”。
 - 白平衡、释放模式等少数取值的名称按 libgphoto2 的表翻译；表里没有的值显示为十六进制（如 `0x801A`），不影响设置。
 
 ## 9. 参考资料

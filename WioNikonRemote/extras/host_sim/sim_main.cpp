@@ -166,8 +166,71 @@ int main(int argc, char **argv) {
   press(WIO_KEY_C);  // any key leaves the preview
   CHECK(screen == Screen::Home, "key leaves preview");
 
+  CHECK(simState().modeChanges == 0 && simState().pcMode == 0,
+        "body never put into PC control mode (release works without it)");
   CHECK(simState().protocolErrors == 0, "no PTP protocol errors (%d)", simState().protocolErrors);
   CHECK(simState().dmaOverrunRisk == 0, "all bulk IN reads are multiples of 64");
+
+  printf("== body that only releases in PC control mode\n");
+  {
+    SimConfig c = cfg;
+    c.busyOnFirstSet = false;
+    c.requirePcMode = true;
+    simPlug(false);
+    runFor(200);
+    simResetCamera(c);
+    simPlug(true);
+    runUntil([] { return screen == Screen::Home && cam.state() == CamState::Ready; }, 6000);
+    press(WIO_KEY_A);
+    int refused = simState().refusedReleases;
+    CHECK(refused >= 1 && simState().captures == 1 && screen == Screen::Preview,
+          "refused (%d), then captured in PC control mode, preview shown", refused);
+    CHECK(simState().pcMode == 0 && simState().modeChanges == 2, "PC control mode left after the shot");
+    press(WIO_KEY_C);
+    press(WIO_KEY_A);
+    CHECK(simState().refusedReleases == refused && simState().captures == 2 && simState().pcMode == 0 &&
+              simState().modeChanges == 4,
+          "second shot enters PC mode up front and leaves it again");
+    press(WIO_KEY_C);
+    CHECK(simState().protocolErrors == 0, "no protocol errors");
+  }
+
+  printf("== autofocus fails\n");
+  {
+    SimConfig c = cfg;
+    c.busyOnFirstSet = false;
+    c.afFails = true;
+    simPlug(false);
+    runFor(200);
+    simResetCamera(c);
+    simPlug(true);
+    runUntil([] { return screen == Screen::Home && cam.state() == CamState::Ready; }, 6000);
+    if (!afOn) press(WIO_KEY_B);
+    int thumbs = simState().thumbsSent;
+    press(WIO_KEY_A);
+    CHECK(screen == Screen::Home && !strcmp(toastMsg, "Focus failed") && simState().thumbsSent == thumbs,
+          "toast '%s', no preview", toastMsg);
+  }
+
+  printf("== release accepted but no image reported\n");
+  {
+    SimConfig c = cfg;
+    c.busyOnFirstSet = false;
+    c.noImageEvent = true;
+    simPlug(false);
+    runFor(200);
+    simResetCamera(c);
+    simPlug(true);
+    runUntil([] { return screen == Screen::Home && cam.state() == CamState::Ready; }, 6000);
+    press(WIO_KEY_A);
+    CHECK(screen == Screen::Home && !strcmp(toastMsg, "No new image") && cam.state() == CamState::Ready,
+          "toast '%s', still connected", toastMsg);
+    simPlug(false);
+    runFor(200);
+    simResetCamera(cfg);
+    simPlug(true);
+    runUntil([] { return screen == Screen::Home && cam.state() == CamState::Ready; }, 6000);
+  }
 
   printf("== unplug\n");
   simPlug(false);
