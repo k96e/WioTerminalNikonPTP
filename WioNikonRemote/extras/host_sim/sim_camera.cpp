@@ -73,6 +73,9 @@ static std::deque<std::pair<uint16_t, uint32_t>> g_events;
 static int g_busyPolls = 0;
 static bool g_vbus = false;
 static bool g_afFailPending = false;
+static bool g_finalPending = false;
+static uint32_t g_finalDue = 0, g_finalHandle = 0;
+static const uint32_t kTempBit = 0x20000000;
 // Current IN container being delivered packet by packet.
 static std::vector<uint8_t> g_cur;
 static size_t g_curOff = 0;
@@ -159,6 +162,7 @@ void simResetCamera(const SimConfig &cfg) {
   g_inQ.clear();
   g_curActive = false;
   g_afFailPending = false;
+  g_finalPending = false;
   g_out.clear();
   g_events.clear();
   g_sessionOpen = false;
@@ -299,6 +303,11 @@ static void handleCommand(uint16_t op, uint32_t tid, const std::vector<uint32_t>
       g_pendingSetTid = tid;
       break;  // response after data phase
     case PTP_OC_NIKON_GetEvent: {
+      if (g_finalPending && (int32_t)(g_now - g_finalDue) >= 0) {
+        g_finalPending = false;
+        simQueueEvent(PTP_EC_ObjectAdded, g_finalHandle);
+        simQueueEvent(PTP_EC_CaptureComplete, 0x21);
+      }
       std::vector<uint8_t> d;
       le16(d, g_events.size());
       for (auto &e : g_events) {
@@ -336,8 +345,15 @@ static void handleCommand(uint16_t op, uint32_t tid, const std::vector<uint32_t>
       g_state.lastFolder = folder;
       g_state.lastImage = img;
       simQueueEvent(PTP_EC_ObjectAdded, folder);
-      simQueueEvent(PTP_EC_ObjectAdded, img);
-      simQueueEvent(PTP_EC_CaptureComplete, 0);
+      if (g_state.cfg.zFinalDelayMs >= 0) {
+        simQueueEvent(PTP_EC_ObjectAdded, img | kTempBit);
+        g_finalPending = true;
+        g_finalDue = g_now + g_state.cfg.zFinalDelayMs;
+        g_finalHandle = img;
+      } else {
+        simQueueEvent(PTP_EC_ObjectAdded, img);
+        simQueueEvent(PTP_EC_CaptureComplete, 0);
+      }
       g_props[PTP_DPC_NIKON_ExposureRemaining].value--;
       g_fileNo++;
       respond(PTP_RC_OK, tid);
@@ -381,6 +397,12 @@ static void handleCommand(uint16_t op, uint32_t tid, const std::vector<uint32_t>
     }
     case PTP_OC_GetThumb:
       if (p[0] == g_state.lastFolder) g_state.protocolErrors++;
+      g_state.lastThumbHandle = p[0];
+      if (p[0] & kTempBit) {  // still being written: no thumbnail yet
+        g_state.thumbRefusals++;
+        respond(PTP_RC_NoThumbnailPresent, tid);
+        break;
+      }
       queueContainer(PTP_CT_DATA, op, tid, g_thumb);
       g_state.thumbContainerLen = 12 + g_thumb.size();
       respond(PTP_RC_OK, tid);

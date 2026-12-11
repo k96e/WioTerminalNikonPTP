@@ -195,6 +195,24 @@ int main(int argc, char **argv) {
     CHECK(simState().protocolErrors == 0, "no protocol errors");
   }
 
+  printf("== Nikon Z: temporary object first, final file later\n");
+  for (int delayMs : {500, 3000}) {
+    SimConfig c = cfg;
+    c.busyOnFirstSet = false;
+    c.zFinalDelayMs = delayMs;
+    simPlug(false);
+    runFor(200);
+    simResetCamera(c);
+    simPlug(true);
+    runUntil([] { return screen == Screen::Home && cam.state() == CamState::Ready; }, 6000);
+    press(WIO_KEY_A);
+    CHECK(screen == Screen::Preview && simState().thumbsSent == 1 &&
+              simState().lastThumbHandle == simState().lastImage && cam.state() == CamState::Ready,
+          "final after %d ms: preview from 0x%08x (temp refusals %d)", delayMs,
+          simState().lastThumbHandle, simState().thumbRefusals);
+    press(WIO_KEY_C);
+  }
+
   printf("== autofocus fails\n");
   {
     SimConfig c = cfg;

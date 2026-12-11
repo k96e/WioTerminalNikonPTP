@@ -283,6 +283,7 @@ const char *NikonCamera::rcText(uint16_t rc) {
     case PTP_RC_X_PROTOCOL: return "Protocol error";
     case PTP_RC_X_NOT_READY: return "Not connected";
     case PTP_RC_X_NO_IMAGE: return "No new image";
+    case PTP_RC_NoThumbnailPresent: return "No thumbnail";
     case PTP_RC_NIKON_ChangeCameraModeFailed: return "Mode change failed";
   }
   static char buf[16];
@@ -784,37 +785,54 @@ uint16_t NikonCamera::captureShot(bool autofocus, CaptureResult *res, uint8_t *t
   }
 
   if (cb) cb("Saving");
-  // Wait for ObjectAdded of an image (not a newly created folder).
+  // Wait for ObjectAdded of an image (not a newly created folder). Nikon Z
+  // bodies first add a temporary object (handle with a high bit set, no
+  // thumbnail yet), then the final file, then CaptureComplete. So after the
+  // first image keep listening until CaptureComplete or a short settle
+  // time, and use the last image reported.
   uint32_t handle = 0;
   bool done = false;
-  uint32_t evUntil = millis() + APP_IMAGE_EVENT_MS;
-  while (!handle && (int32_t)(evUntil - millis()) > 0 && tr.attached()) {
+  auto inspect = [&](uint32_t h) -> bool {  // true if h is an image
+    uint32_t len = 0;
+    uint16_t orc = tr.receive(PTP_OC_GetObjectInfo, &h, 1, rx, sizeof rx, &len);
+    if (orc != PTP_RC_OK || len < 52) {
+      LOGF("cam: object 0x%08lx: GetObjectInfo -> %s, using it anyway", h, rcText(orc));
+      return true;
+    }
+    Reader r(rx, len);
+    r.u32();                 // StorageID
+    uint16_t fmt = r.u16();  // ObjectFormat
+    // ProtectionStatus, CompressedSize, ThumbFormat, ThumbCompressedSize,
+    // 5 x (Thumb/Image W,H, BitDepth), ParentObject, AssocType, AssocDesc, SeqNo
+    r.skip(2 + 4 + 2 + 4 + 4 * 5 + 4 + 2 + 4 + 4);
+    char name[24];
+    r.str(name, sizeof name);
+    if (fmt == PTP_OFC_Association) {
+      LOGF("cam: object 0x%08lx is a folder", h);
+      return false;
+    }
+    res->format = fmt;
+    snprintf(res->filename, sizeof res->filename, "%s", r.ok ? name : "");
+    LOGF("cam: new image 0x%08lx fmt 0x%04x %s", h, fmt, res->filename);
+    return true;
+  };
+  auto collect = [&]() {  // one GetEvent round; newest image wins
     uint32_t hs[4];
     uint8_t nh = 0;
     pollEvents(hs, &nh, &done);
-    for (uint8_t k = 0; k < nh && !handle; k++) {
-      uint32_t h = hs[k];
-      uint32_t len = 0;
-      uint16_t orc = tr.receive(PTP_OC_GetObjectInfo, &h, 1, rx, sizeof rx, &len);
-      if (orc != PTP_RC_OK || len < 52) {
-        handle = h;  // can't inspect it; take it anyway
-        break;
-      }
-      Reader r(rx, len);
-      r.u32();                 // StorageID
-      uint16_t fmt = r.u16();  // ObjectFormat
-      // ProtectionStatus, CompressedSize, ThumbFormat, ThumbCompressedSize,
-      // 5 x (Thumb/Image W,H, BitDepth), ParentObject, AssocType, AssocDesc, SeqNo
-      r.skip(2 + 4 + 2 + 4 + 4 * 5 + 4 + 2 + 4 + 4);
-      char name[24];
-      r.str(name, sizeof name);
-      if (fmt == PTP_OFC_Association) continue;  // a new DCIM folder, keep waiting
-      handle = h;
-      res->format = fmt;
-      snprintf(res->filename, sizeof res->filename, "%s", r.ok ? name : "");
-      LOGF("cam: new image 0x%08lx fmt 0x%04x %s", h, fmt, res->filename);
-    }
+    for (uint8_t k = 0; k < nh; k++)
+      if (hs[k] != handle && inspect(hs[k])) handle = hs[k];
+  };
+
+  uint32_t evUntil = millis() + APP_IMAGE_EVENT_MS;
+  while (!handle && (int32_t)(evUntil - millis()) > 0 && tr.attached()) {
+    collect();
     if (!handle) delay(60);
+  }
+  uint32_t settleUntil = millis() + APP_IMAGE_SETTLE_MS;
+  while (handle && !done && (int32_t)(settleUntil - millis()) > 0 && tr.attached()) {
+    delay(60);
+    collect();
   }
   res->handle = handle;
   refreshStatus();
@@ -824,19 +842,27 @@ uint16_t NikonCamera::captureShot(bool autofocus, CaptureResult *res, uint8_t *t
   }
 
 #if APP_SHOW_PREVIEW
-  if (handle && thumbBuf && thumbCap && supportsOp(PTP_OC_GetThumb)) {
+  if (thumbBuf && thumbCap && supportsOp(PTP_OC_GetThumb)) {
     if (cb) cb("Preview");
-    uint32_t len = 0, total = 0;
-    uint16_t trc = tr.receive(PTP_OC_GetThumb, &handle, 1, thumbBuf, thumbCap, &len, nullptr, 8000, &total);
-    if (trc == PTP_RC_OK && len == total) {
-      res->thumbLen = len;
-    } else {
-      LOGF("cam: GetThumb -> %s (%lu/%lu)", rcText(trc), len, total);
+    uint32_t thumbUntil = millis() + APP_THUMB_WAIT_MS;
+    for (;;) {
+      uint32_t len = 0, total = 0;
+      uint16_t trc = tr.receive(PTP_OC_GetThumb, &handle, 1, thumbBuf, thumbCap, &len, nullptr, 8000, &total);
+      if (trc == PTP_RC_OK && len == total) {
+        res->thumbLen = len;
+        break;
+      }
+      LOGF("cam: GetThumb 0x%08lx -> %s (%lu/%lu)", handle, rcText(trc), len, total);
+      bool retry = trc == PTP_RC_NoThumbnailPresent || isBusy(trc) || trc == PTP_RC_NIKON_InvalidStatus;
+      if (!retry || (int32_t)(thumbUntil - millis()) <= 0 || !tr.attached()) break;
+      delay(250);
+      collect();  // the final object may be announced meanwhile
     }
   }
 #else
   (void)thumbBuf;
   (void)thumbCap;
 #endif
+  res->handle = handle;
   return PTP_RC_OK;
 }

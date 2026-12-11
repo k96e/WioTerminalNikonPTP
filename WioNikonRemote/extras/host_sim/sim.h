@@ -13,6 +13,8 @@ struct SimConfig {
   bool requirePcMode = false;  // 0x9207 answers InvalidStatus outside PC control mode
   bool afFails = false;        // AF release: DeviceReady ends with OutOfFocus, no image
   bool noImageEvent = false;   // release OK, but no ObjectAdded is ever queued
+  int zFinalDelayMs = -1;      // >= 0: Nikon Z style, temporary object (no thumbnail)
+                               // first, final object + CaptureComplete this much later
 };
 
 struct SimState {
@@ -20,6 +22,8 @@ struct SimState {
   int commands = 0, protocolErrors = 0, dmaOverrunRisk = 0, captures = 0, sets = 0;
   int pipeOpens = 0, midNaks = 0;
   int pcMode = 0, modeChanges = 0, refusedReleases = 0;
+  int thumbRefusals = 0;
+  uint32_t lastThumbHandle = 0;
   int deviceResets = 0, enumerations = 0, thumbsSent = 0, forbiddenPinWrites = 0;
   bool sawBusySet = false, lastAf = false;
   uint32_t lastFolder = 0, lastImage = 0;

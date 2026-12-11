@@ -51,6 +51,7 @@
 #define PTP_RC_AccessDenied             0x200F
 #define PTP_RC_DevicePropNotSupported   0x200A
 #define PTP_RC_StoreNotAvailable        0x2013
+#define PTP_RC_NoThumbnailPresent 0x2010
 #define PTP_RC_DeviceBusy               0x2019
 #define PTP_RC_InvalidDevicePropValue   0x201C
 #define PTP_RC_ParameterNotSupported    0x2006

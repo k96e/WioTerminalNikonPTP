@@ -25,6 +25,13 @@
 
 // How long to wait for the camera to report the new image after a release.
 #define APP_IMAGE_EVENT_MS 15000
+// After the first image is reported, keep listening this long (or until
+// CaptureComplete) for the final object. Nikon Z bodies first announce a
+// temporary object that has no thumbnail yet, then the file on the card.
+#define APP_IMAGE_SETTLE_MS 2000
+// How long to keep retrying GetThumb while the camera says "no thumbnail
+// present" / "busy" (the file may still be being written).
+#define APP_THUMB_WAIT_MS 5000
 
 // Poll interval of Nikon GetEvent (0x90C7) while idle.
 #define APP_EVENT_POLL_MS 400
